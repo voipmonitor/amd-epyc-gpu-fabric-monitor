@@ -3,9 +3,10 @@
 AMD EPYC Data Fabric, xGMI & PCIe + GPU Utilization Real-Time Monitor
 
 Two-column layout:
-  LEFT:  Data Fabric links, PCIe IOM bandwidth, Network I/O
+  LEFT:  Data Fabric links, PCIe IO bandwidth, Network I/O
   RIGHT: Per-GPU SM/MEM utilization, PCIe throughput, power, temp, VRAM
 
+Supports: Genoa (Zen4, EPYC 9004), Turin (Zen5, EPYC 9005)
 Requires: root, perf, amd_uncore module
 Optional: nvidia-smi
 
@@ -28,6 +29,86 @@ HISTORY_LEN = 60
 SPARK = "▁▂▃▄▅▆▇█"
 
 
+# ─── Platform Detection ──────────────────────────────────────────────────────
+
+class DFPlatform:
+    """Auto-detect AMD EPYC generation and provide event naming."""
+
+    def __init__(self):
+        perf_out = ""
+        try:
+            perf_out = subprocess.check_output(
+                ["perf", "list"], text=True, timeout=10, stderr=subprocess.STDOUT)
+        except Exception:
+            pass
+
+        if "local_socket_outbound_data_beats_link_0" in perf_out:
+            # Turin (Zen5, EPYC 9005) - underscore before index
+            self.gen = "turin"
+            self.num_links = sum(1 for i in range(8)
+                                if f"local_socket_outbound_data_beats_link_{i}" in perf_out)
+            self.num_io = sum(1 for i in range(16)
+                             if f"local_socket_upstream_read_data_beats_io_{i}" in perf_out)
+            self.num_cfi = sum(1 for i in range(16)
+                              if f"local_socket_outbound_data_beats_cfi_{i}" in perf_out)
+            self.bus_per_io = 0x100 // max(self.num_io, 1)
+        elif "local_socket_outbound_data_beats_link0" in perf_out:
+            # Genoa (Zen4, EPYC 9004) - no underscore
+            self.gen = "genoa"
+            self.num_links = 8
+            self.num_io = 4
+            self.num_cfi = 0
+            self.bus_per_io = 0x40
+        else:
+            self.gen = "unknown"
+            self.num_links = 0
+            self.num_io = 0
+            self.num_cfi = 0
+            self.bus_per_io = 0x40
+
+    def link_event(self, i):
+        if self.gen == "turin":
+            return f"amd_df/local_socket_outbound_data_beats_link_{i}/"
+        return f"amd_df/local_socket_outbound_data_beats_link{i}/"
+
+    def io_read_event(self, i):
+        if self.gen == "turin":
+            return f"amd_df/local_socket_upstream_read_data_beats_io_{i}/"
+        return f"amd_df/local_socket_upstream_read_beats_iom{i}/"
+
+    def io_write_event(self, i):
+        if self.gen == "turin":
+            return f"amd_df/local_socket_upstream_write_data_beats_io_{i}/"
+        return f"amd_df/local_socket_upstream_write_beats_iom{i}/"
+
+    def rem_io_read_event(self, i):
+        if self.gen == "turin":
+            return f"amd_df/remote_socket_upstream_read_data_beats_io_{i}/"
+        return f"amd_df/remote_socket_upstream_read_beats_iom{i}/"
+
+    def rem_io_write_event(self, i):
+        if self.gen == "turin":
+            return f"amd_df/remote_socket_upstream_write_data_beats_io_{i}/"
+        return f"amd_df/remote_socket_upstream_write_beats_iom{i}/"
+
+    def cfi_event(self, i):
+        if self.gen == "turin":
+            return f"amd_df/local_socket_outbound_data_beats_cfi_{i}/"
+        inf = i // 8
+        ccm = i % 8
+        return f"amd_df/local_socket_inf{inf}_outbound_data_beats_ccm{ccm}/"
+
+    @property
+    def io_label(self):
+        return "IO" if self.gen == "turin" else "IOM"
+
+    @property
+    def num_cfi_effective(self):
+        if self.gen == "turin":
+            return self.num_cfi
+        return 16  # 2 INFs * 8 CCMs
+
+
 # ─── Prerequisites & Discovery ───────────────────────────────────────────────
 
 def check_prerequisites():
@@ -42,19 +123,19 @@ def check_prerequisites():
     return errors
 
 
-def discover_pcie_topology():
-    iom_map = {0: [], 1: [], 2: [], 3: []}
-    bus_to_iom = {}
-    for b in range(0x00, 0x40): bus_to_iom[b] = 0
-    for b in range(0x40, 0x80): bus_to_iom[b] = 1
-    for b in range(0x80, 0xC0): bus_to_iom[b] = 2
-    for b in range(0xC0, 0x100): bus_to_iom[b] = 3
+def discover_pcie_topology(plat):
+    io_map = {i: [] for i in range(plat.num_io)}
+    bus_to_io = {}
+    for i in range(plat.num_io):
+        base = i * plat.bus_per_io
+        for b in range(base, min(base + plat.bus_per_io, 0x100)):
+            bus_to_io[b] = i
     cls_map = {"0300": "GPU", "0302": "GPU", "0200": "NIC",
                "0108": "NVMe", "0107": "SAS", "0104": "RAID"}
     try:
         out = subprocess.check_output(["lspci", "-D", "-mm"], text=True, timeout=5)
     except Exception:
-        return {i: "" for i in range(4)}
+        return {i: "" for i in range(plat.num_io)}
     for line in out.strip().split("\n"):
         parts = line.split('"')
         if len(parts) < 8:
@@ -73,39 +154,38 @@ def discover_pcie_topology():
             pass
         if cls_code in cls_map:
             dt = cls_map[cls_code]
-            iom = bus_to_iom.get(bus_num, -1)
-            if 0 <= iom <= 3:
+            io_idx = bus_to_io.get(bus_num, -1)
+            if 0 <= io_idx < plat.num_io:
                 ss = slot.replace("0000:", "")
                 if dt == "GPU" and "NVIDIA" in vendor.upper():
                     dt = "nGPU"
                 elif dt == "GPU" and "ASPEED" in vendor.upper():
                     dt = "BMC"
-                iom_map[iom].append(f"{dt}({ss})")
-    return {i: " ".join(v) if v else "(empty)" for i, v in iom_map.items()}
+                io_map[io_idx].append(f"{dt}({ss})")
+    return {i: " ".join(v) if v else "(empty)" for i, v in io_map.items()}
 
 
 # ─── Data Collectors ─────────────────────────────────────────────────────────
 
 class PerfDFCollector:
-    def __init__(self):
+    def __init__(self, plat):
+        self.plat = plat
         self.lock = threading.Lock()
         self.latest = {}
         self.history = defaultdict(lambda: deque(maxlen=HISTORY_LEN))
         self.proc = None
         self._stop = threading.Event()
         self.events = []
-        for i in range(8):
-            self.events.append(f"amd_df/local_socket_outbound_data_beats_link{i}/")
-        for i in range(4):
-            self.events.append(f"amd_df/local_socket_upstream_read_beats_iom{i}/")
-            self.events.append(f"amd_df/local_socket_upstream_write_beats_iom{i}/")
-        for i in range(4):
-            self.events.append(f"amd_df/remote_socket_upstream_read_beats_iom{i}/")
-            self.events.append(f"amd_df/remote_socket_upstream_write_beats_iom{i}/")
-        for inf in range(2):
-            for ccm in range(8):
-                self.events.append(
-                    f"amd_df/local_socket_inf{inf}_outbound_data_beats_ccm{ccm}/")
+        for i in range(plat.num_links):
+            self.events.append(plat.link_event(i))
+        for i in range(plat.num_io):
+            self.events.append(plat.io_read_event(i))
+            self.events.append(plat.io_write_event(i))
+        for i in range(plat.num_io):
+            self.events.append(plat.rem_io_read_event(i))
+            self.events.append(plat.rem_io_write_event(i))
+        for i in range(plat.num_cfi_effective):
+            self.events.append(plat.cfi_event(i))
 
     def start(self):
         self._stop.clear()
@@ -349,7 +429,7 @@ def draw_hdr(scr, r, c, title, end_col, attr):
 
 # ─── Main UI ─────────────────────────────────────────────────────────────────
 
-def draw_ui(stdscr, df, gpu, net, iom_devs):
+def draw_ui(stdscr, plat, df, gpu, net, io_devs):
     curses.curs_set(0)
     curses.start_color()
     curses.use_default_colors()
@@ -420,7 +500,8 @@ def draw_ui(stdscr, df, gpu, net, iom_devs):
 
         # ─────────────── Title ───────────────
         row = 0
-        title = "AMD EPYC DF & PCIe + GPU Monitor"
+        gen_str = f" [{plat.gen.upper()}]" if plat.gen != "unknown" else ""
+        title = f"AMD EPYC DF & PCIe + GPU Monitor{gen_str}"
         st = "PAUSED" if paused else "LIVE"
         sa(stdscr, row, 1, f" {title} ", H)
         sa(stdscr, row, len(title) + 4, f" [{st}] ", A if paused else V)
@@ -435,8 +516,8 @@ def draw_ui(stdscr, df, gpu, net, iom_devs):
         row += 1
         total_link = 0
         shown = 0
-        for i in range(8):
-            k = f"amd_df/local_socket_outbound_data_beats_link{i}/"
+        for i in range(plat.num_links):
+            k = plat.link_event(i)
             bw = dfd.get(k, 0)
             total_link += bw
             hl = dfh.get(k, [])
@@ -460,22 +541,24 @@ def draw_ui(stdscr, df, gpu, net, iom_devs):
         sa(stdscr, row, 7+bar_w, fmt_bw(total_link), V|curses.A_BOLD)
         row += 2
 
-        # ── PCIe IOM ──
+        # ── PCIe IO ──
         if row < scr_h - 8:
-            draw_hdr(stdscr, row, 0, "PCIe IOM (upstream DMA)", left_w, H)
+            lbl = plat.io_label
+            draw_hdr(stdscr, row, 0,
+                     f"PCIe {lbl} (upstream DMA)", left_w, H)
             row += 1
             hb = max(3, bar_w // 2)
-            for i in range(4):
+            for i in range(plat.num_io):
                 if row >= scr_h - 3: break
-                rk = f"amd_df/local_socket_upstream_read_beats_iom{i}/"
-                wk = f"amd_df/local_socket_upstream_write_beats_iom{i}/"
+                rk = plat.io_read_event(i)
+                wk = plat.io_write_event(i)
                 rb, wb = dfd.get(rk, 0), dfd.get(wk, 0)
                 rhl, whl = dfh.get(rk, []), dfh.get(wk, [])
-                devs = iom_devs.get(i, "")
+                devs = io_devs.get(i, "")
                 ml = min(left_w - 12, 40)
                 if len(devs) > ml: devs = devs[:ml-2]+".."
-                sa(stdscr, row, 2, f"IOM{i}", T|curses.A_BOLD)
-                sa(stdscr, row, 7, f"[{devs}]", D)
+                sa(stdscr, row, 2, f"{lbl}{i}", T|curses.A_BOLD)
+                sa(stdscr, row, 2 + len(lbl) + 2, f"[{devs}]", D)
                 row += 1
                 if row >= scr_h - 2: break
                 rmx, wmx = auto_max(rhl, 64e9), auto_max(whl, 64e9)
@@ -490,14 +573,15 @@ def draw_ui(stdscr, df, gpu, net, iom_devs):
 
             if show_remote and row < scr_h - 8:
                 row += 1
-                sa(stdscr, row, 2, "Remote IOM (via xGMI):", T|curses.A_BOLD)
+                sa(stdscr, row, 2,
+                   f"Remote {lbl} (via xGMI):", T|curses.A_BOLD)
                 row += 1
-                for i in range(4):
+                for i in range(plat.num_io):
                     if row >= scr_h - 2: break
-                    rk = f"amd_df/remote_socket_upstream_read_beats_iom{i}/"
-                    wk = f"amd_df/remote_socket_upstream_write_beats_iom{i}/"
+                    rk = plat.rem_io_read_event(i)
+                    wk = plat.rem_io_write_event(i)
                     rb, wb = dfd.get(rk, 0), dfd.get(wk, 0)
-                    sa(stdscr, row, 3, f"IOM{i} R:", T)
+                    sa(stdscr, row, 3, f"{lbl}{i} R:", T)
                     sa(stdscr, row, 13, fmt_bw(rb), V)
                     sa(stdscr, row, 26, "W:", T)
                     sa(stdscr, row, 29, fmt_bw(wb), V)
@@ -530,18 +614,27 @@ def draw_ui(stdscr, df, gpu, net, iom_devs):
         if row < scr_h - 5:
             draw_hdr(stdscr, row, 0, "Summary", left_w, H)
             row += 1
-            tr = sum(dfd.get(f"amd_df/local_socket_upstream_read_beats_iom{i}/",0) for i in range(4))
-            tw = sum(dfd.get(f"amd_df/local_socket_upstream_write_beats_iom{i}/",0) for i in range(4))
-            ti = sum(dfd.get(f"amd_df/local_socket_inf{inf}_outbound_data_beats_ccm{ccm}/",0)
-                     for inf in range(2) for ccm in range(8))
-            tgr = sum(gd.get(i, {}).get("rxpci", 0) for i in range(len(gpu.gpu_info)))
-            tgt = sum(gd.get(i, {}).get("txpci", 0) for i in range(len(gpu.gpu_info)))
-            sa(stdscr, row, 2, f"Fabric: {fmt_bw(total_link)}  INF: {fmt_bw(ti)}", V)
+            tr = sum(dfd.get(plat.io_read_event(i), 0)
+                     for i in range(plat.num_io))
+            tw = sum(dfd.get(plat.io_write_event(i), 0)
+                     for i in range(plat.num_io))
+            ti = sum(dfd.get(plat.cfi_event(i), 0)
+                     for i in range(plat.num_cfi_effective))
+            tgr = sum(gd.get(i, {}).get("rxpci", 0)
+                      for i in range(len(gpu.gpu_info)))
+            tgt = sum(gd.get(i, {}).get("txpci", 0)
+                      for i in range(len(gpu.gpu_info)))
+            lbl = plat.io_label
+            cfi_lbl = "CFI" if plat.gen == "turin" else "INF"
+            sa(stdscr, row, 2,
+               f"Fabric: {fmt_bw(total_link)}  {cfi_lbl}: {fmt_bw(ti)}", V)
             row += 1
-            sa(stdscr, row, 2, f"IOM: R {fmt_bw(tr)} W {fmt_bw(tw)}", V)
+            sa(stdscr, row, 2,
+               f"{lbl}: R {fmt_bw(tr)} W {fmt_bw(tw)}", V)
             row += 1
             if gpu.gpu_info:
-                sa(stdscr, row, 2, f"GPU PCIe: RX {tgr:5d} TX {tgt:5d} MB/s", V)
+                sa(stdscr, row, 2,
+                   f"GPU PCIe: RX {tgr:5d} TX {tgt:5d} MB/s", V)
                 row += 1
 
         # ── Divider for two-column mode ──
@@ -559,7 +652,8 @@ def draw_ui(stdscr, df, gpu, net, iom_devs):
             gr = gpu_start_row
 
             # Panel header
-            draw_hdr(stdscr, gr, x0, "GPU Utilization & Bottleneck Analysis", x0+pw, H)
+            draw_hdr(stdscr, gr, x0,
+                     "GPU Utilization & Bottleneck Analysis", x0+pw, H)
             gr += 1
 
             # Legend
@@ -733,12 +827,18 @@ def main():
         print("\nUsage: sudo python3 amd_fabric_monitor.py", file=sys.stderr)
         sys.exit(1)
 
-    print("Discovering PCIe topology...")
-    iom_devs = discover_pcie_topology()
-    for i, devs in sorted(iom_devs.items()):
-        print(f"  IOM{i}: {devs}")
+    print("Detecting platform...")
+    plat = DFPlatform()
+    print(f"  Detected: {plat.gen.upper()} "
+          f"({plat.num_links} links, {plat.num_io} {plat.io_label} ports, "
+          f"{plat.num_cfi_effective} CFI/INF)")
 
-    df_coll = PerfDFCollector()
+    print("Discovering PCIe topology...")
+    io_devs = discover_pcie_topology(plat)
+    for i, devs in sorted(io_devs.items()):
+        print(f"  {plat.io_label}{i}: {devs}")
+
+    df_coll = PerfDFCollector(plat)
     gpu_coll = GpuCollector()
     net_stats = NetStats()
 
@@ -762,7 +862,8 @@ def main():
     signal.signal(signal.SIGTERM, lambda *a: (cleanup(), sys.exit(0)))
 
     try:
-        curses.wrapper(lambda s: draw_ui(s, df_coll, gpu_coll, net_stats, iom_devs))
+        curses.wrapper(
+            lambda s: draw_ui(s, plat, df_coll, gpu_coll, net_stats, io_devs))
     finally:
         cleanup()
 
